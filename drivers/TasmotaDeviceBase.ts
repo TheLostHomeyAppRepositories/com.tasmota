@@ -14,6 +14,8 @@ export default class TasmotaDeviceBase extends Homey.Device {
   private topicParts!: TopicParts;
   private boundHandleMessage!: (topic: string, payload: string) => void;
   private boundOnDiscovery?: (mac: string, config: TasmotaDiscoveryPayload) => void;
+  /** Discovery says DeepSleep is configured, so an Offline LWT means asleep (#123) */
+  private deepSleep = false;
   private boundOnReadingsDiscovered?: (mac: string, sensors: SensorsPayload) => void;
   /** Set when discovery no longer describes this kind of device (#112) */
   private typeWarning: string | null = null;
@@ -78,6 +80,10 @@ export default class TasmotaDeviceBase extends Homey.Device {
 
   /** Update settings (and MQTT routing, if the topic changed) from a discovery message. */
   private async applyDiscovery(config: TasmotaDiscoveryPayload): Promise<void> {
+    // A sleeping device can't answer the state query, and its retained Offline can arrive
+    // before discovery or before the device registers on app start, so don't wait for it (#123)
+    this.deepSleep = config.deepSleep;
+    if (this.deepSleep && !this.getAvailable()) await this.setAvailable();
     await this.onDiscovery(config);
     this.checkType(config);
     await this.addMissingReadings();
@@ -160,7 +166,9 @@ export default class TasmotaDeviceBase extends Homey.Device {
       const settings = this.getSettings();
       const lwtPayload = payload.trim().toLowerCase();
       if (lwtPayload === (settings.ofln as string).toLowerCase()) {
-        this.setUnavailable('Device offline').catch(this.error);
+        // A deep-sleep device is asleep, not gone: keep it and its last readings (#123)
+        if (this.deepSleep) this.setAvailable().catch(this.error);
+        else this.setUnavailable('Device offline').catch(this.error);
       } else if (lwtPayload === (settings.onln as string).toLowerCase()) {
         this.setAvailable().catch(this.error);
         this.requestState();
