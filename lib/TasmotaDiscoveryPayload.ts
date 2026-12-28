@@ -23,18 +23,49 @@ const ENERGY_READINGS: ReadonlyArray<[key: string, capability: string]> = [
  * capability, and the factor from Tasmota's unit to Homey's. Readings are nested under the
  * sensor's name: {"SCD30":{"CarbonDioxide":612,...}}.
  */
-export const SENSOR_READINGS: ReadonlyArray<{ key: string; capability: string; factor?: number }> = [
-  { key: 'Temperature', capability: 'measure_temperature' },
-  { key: 'Humidity', capability: 'measure_humidity' },
-  { key: 'Pressure', capability: 'measure_pressure' },
-  { key: 'Illuminance', capability: 'measure_luminance' }, // lx (TSL2561, MAX44009, ...)
-  { key: 'CarbonDioxide', capability: 'measure_co2' }, // ppm (SCD30, SCD40, MH-Z19, ...)
-  { key: 'PM1', capability: 'measure_pm1' }, // μg/m³ (PMS5003, SPS30, ...)
-  { key: 'PM2.5', capability: 'measure_pm25' }, // μg/m³ (PMS5003, SDS011, SPS30, ...)
-  { key: 'PM10', capability: 'measure_pm10' }, // μg/m³
-  { key: 'UvIndex', capability: 'measure_ultraviolet' }, // UV index (VEML6070, VEML6075)
-  { key: 'Distance', capability: 'measure_distance', factor: 0.01 }, // cm (SR04, VL53L0X) to m
+export const SENSOR_READINGS: ReadonlyArray<{ key: string; capability: string; title: string; factor?: number }> = [
+  { key: 'Temperature', capability: 'measure_temperature', title: 'Temperature' },
+  { key: 'Humidity', capability: 'measure_humidity', title: 'Humidity' },
+  { key: 'Pressure', capability: 'measure_pressure', title: 'Pressure' },
+  { key: 'Illuminance', capability: 'measure_luminance', title: 'Light level' }, // lx (TSL2561, MAX44009, ...)
+  { key: 'CarbonDioxide', capability: 'measure_co2', title: 'CO2' }, // ppm (SCD30, SCD40, MH-Z19, ...)
+  { key: 'PM1', capability: 'measure_pm1', title: 'PM1' }, // μg/m³ (PMS5003, SPS30, ...)
+  { key: 'PM2.5', capability: 'measure_pm25', title: 'PM2.5' }, // μg/m³ (PMS5003, SDS011, SPS30, ...)
+  { key: 'PM10', capability: 'measure_pm10', title: 'PM10' }, // μg/m³
+  { key: 'UvIndex', capability: 'measure_ultraviolet', title: 'UV index' }, // UV index (VEML6070, VEML6075)
+  {
+    key: 'Distance', capability: 'measure_distance', title: 'Distance', factor: 0.01,
+  }, // cm (SR04, VL53L0X) to m
 ];
+
+const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+
+/**
+ * A sensor's lasting identity on a device (#122). Tasmota numbers several DS18B20s in order of
+ * their serial (DS18B20-1, DS18B20-2, xsns_05_ds18x20.ino), so adding one can renumber the rest;
+ * each reports its serial as `Id`, which doesn't change: DS18B20-2 with Id 0316A2795B5C is
+ * `ds18b20_0316a2795b5c`. A sensor without an `Id` (BME280, SHT3X) has a fixed name: `bme280`.
+ */
+export function sensorKey(name: string, sensor: Record<string, unknown>): string {
+  const id = typeof sensor.Id === 'string' && sensor.Id !== '' ? sensor.Id : undefined;
+  return id ? `${slug(name.replace(/[-_]\d+$/, ''))}_${slug(id)}` : slug(name);
+}
+
+/** The sub-capability for a sensor's reading: measure_temperature.ds18b20_0316a2795b5c (#122) */
+export function readingSubCapability(capability: string, key: string): string {
+  return `${capability}.${key}`;
+}
+
+/** Which sensor (by `sensorKey()`) shows each plain reading capability on a device (#122) */
+export type ReadingOwners = Record<string, string>;
+
+/** The device store key for its ReadingOwners */
+export const READING_OWNERS = 'reading_sensors';
+
+/** A reading capability without its sub-capability suffix */
+export function readingBase(capability: string): string {
+  return capability.split('.')[0];
+}
 
 /**
  * hPa per unit of the pressure units Tasmota can report (`PressureUnit`): mmHg with SetOption24,
@@ -400,13 +431,47 @@ export class TasmotaDiscoveryPayload {
     return [...TasmotaDiscoveryPayload.sensorReadingCapabilities(sensors), ...WIFI_CAPABILITIES];
   }
 
-  /** Reading capabilities for the readings any sensor in the payload reports, in SENSOR_READINGS order */
-  static sensorReadingCapabilities(sensors: SensorsPayload | null | undefined): string[] {
-    const keys = new Set<string>();
-    for (const name of TasmotaDiscoveryPayload.getSensorKeys(sensors ?? null)) {
-      for (const field of Object.keys(sensors!.sn[name] as Record<string, unknown>)) keys.add(field);
-    }
-    return SENSOR_READINGS.filter((r) => keys.has(r.key)).map((r) => r.capability);
+  /**
+   * Reading capabilities for the sensors in the payload, in SENSOR_READINGS order. One sensor
+   * per reading gets the plain capability: its owner in `owners`, else the first; each other
+   * sensor gets a sub-capability (`readingSubCapability()`), so two DS18B20s don't share one
+   * value (#122).
+   */
+  static sensorReadingCapabilities(sensors: SensorsPayload | null | undefined, owners: ReadingOwners = {}): string[] {
+    return TasmotaDiscoveryPayload.sensorReadingList(sensors, owners).map((r) => r.capability);
+  }
+
+  /**
+   * Capability options for the sub-capabilities: a title naming the sensor, e.g.
+   * "Temperature (DS18B20-2)", since Homey would otherwise show two "Temperature" (#122).
+   */
+  static sensorReadingOptions(sensors: SensorsPayload | null | undefined, owners: ReadingOwners = {}): Record<string, { title: { en: string } }> {
+    return Object.fromEntries(TasmotaDiscoveryPayload.sensorReadingList(sensors, owners)
+      .filter((r) => r.capability.includes('.'))
+      .map((r) => [r.capability, { title: { en: `${r.title} (${r.sensor})` } }]));
+  }
+
+  /** The sensor that shows each plain reading capability: the owner in `owners`, else the first (#122) */
+  static readingOwners(sensors: SensorsPayload | null | undefined, owners: ReadingOwners = {}): ReadingOwners {
+    return Object.fromEntries(TasmotaDiscoveryPayload.sensorReadingList(sensors, owners)
+      .filter((r) => !r.capability.includes('.'))
+      .map((r) => [r.capability, r.key]));
+  }
+
+  /** Each reading capability with the sensor that fills it, in SENSOR_READINGS order (#122) */
+  static sensorReadingList(
+    sensors: SensorsPayload | null | undefined, owners: ReadingOwners = {},
+  ): Array<{ capability: string; title: string; sensor: string; key: string }> {
+    const names = TasmotaDiscoveryPayload.getSensorKeys(sensors ?? null);
+    return SENSOR_READINGS.flatMap(({ key: field, capability, title }) => {
+      const reporting = names
+        .filter((name) => field in (sensors!.sn[name] as Record<string, unknown>))
+        .map((name) => ({ name, key: sensorKey(name, sensors!.sn[name] as Record<string, unknown>) }));
+      const owner = reporting.find((s) => s.key === owners[capability]) ?? reporting[0];
+      return reporting.map((s) => ({
+        capability: s === owner ? capability : readingSubCapability(capability, s.key), title, sensor: s.name, key: s.key,
+      }));
+    });
   }
 
   /**
@@ -422,8 +487,10 @@ export class TasmotaDiscoveryPayload {
   }
 
   /** Reading capabilities a paired sensor device should have but doesn't (paired before #104) */
-  static missingSensorReadingCapabilities(sensors: SensorsPayload | null | undefined, capabilities: string[]): string[] {
-    return TasmotaDiscoveryPayload.sensorReadingCapabilities(sensors).filter((cap) => !capabilities.includes(cap));
+  static missingSensorReadingCapabilities(
+    sensors: SensorsPayload | null | undefined, capabilities: string[], owners: ReadingOwners = {},
+  ): string[] {
+    return TasmotaDiscoveryPayload.sensorReadingCapabilities(sensors, owners).filter((cap) => !capabilities.includes(cap));
   }
 
   /**
@@ -447,17 +514,36 @@ export class TasmotaDiscoveryPayload {
     );
   }
 
-  /** Capability and value for each reading in a SENSOR message, in message order (#104, #115) */
-  static sensorReadings(data: Record<string, unknown>): Array<[string, number]> {
-    const readings: Array<[string, number]> = [];
+  /**
+   * Capability, value and sensor name for each reading in a SENSOR message, in message order
+   * (#104, #115). The plain capability's owner (`owners`) writes to it, and a sensor whose
+   * sub-capability is in `capabilities` writes to that. With no owner known, the plain
+   * capability takes the first sensor without a sub-capability; other sensors are left out,
+   * so one not yet given its own capability can't overwrite another's (#122).
+   */
+  static sensorReadings(
+    data: Record<string, unknown>, capabilities: string[] = [], owners: ReadingOwners = {},
+  ): Array<[string, number, string]> {
+    const readings: Array<[string, number, string]> = [];
+    const plainTaken = new Set<string>();
     for (const name of TasmotaDiscoveryPayload.sensorNames(data)) {
       const sensor = data[name] as Record<string, unknown>;
       for (const { key, capability, factor } of SENSOR_READINGS) {
         const value = sensor[key];
         if (typeof value !== 'number') continue;
         // Round away float noise from the unit conversion (123.4 cm -> 1.234 m)
-        const converted = factor ? Number((value * factor).toFixed(6)) : value;
-        readings.push([capability, TasmotaDiscoveryPayload.toHomeyUnit(capability, converted, data)]);
+        const converted = TasmotaDiscoveryPayload.toHomeyUnit(capability, factor ? Number((value * factor).toFixed(6)) : value, data);
+        const id = sensorKey(name, sensor);
+        const own = readingSubCapability(capability, id);
+        if (owners[capability] === id) {
+          plainTaken.add(capability);
+          readings.push([capability, converted, name]);
+        } else if (capabilities.includes(own)) {
+          readings.push([own, converted, name]);
+        } else if (!owners[capability] && !plainTaken.has(capability)) {
+          plainTaken.add(capability);
+          readings.push([capability, converted, name]);
+        }
       }
     }
     return readings;

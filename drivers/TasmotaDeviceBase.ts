@@ -1,7 +1,9 @@
 import Homey from 'homey';
 import type TasmotaMqttApp from '../app.js';
 import type TasmotaDriverBase from './TasmotaDriverBase.js';
-import { TasmotaDiscoveryPayload, type SensorsPayload } from '../lib/TasmotaDiscoveryPayload.js';
+import {
+  TasmotaDiscoveryPayload, type SensorsPayload, type ReadingOwners, SENSOR_READINGS, readingBase, READING_OWNERS,
+} from '../lib/TasmotaDiscoveryPayload.js';
 import {
   buildTopic, buildBaseTopic, type TopicParts, PREFIX_CMND, PREFIX_STAT, PREFIX_TELE,
 } from '../lib/TopicBuilder.js';
@@ -72,10 +74,25 @@ export default class TasmotaDeviceBase extends Homey.Device {
     const output = entry?.config?.readingsOutput();
     const driver = this.driver as unknown as TasmotaDriverBase;
     if (!output || !driver.outputsOf(this.getSettings()).includes(output)) return;
-    for (const cap of TasmotaDiscoveryPayload.missingSensorReadingCapabilities(entry?.sensors, this.getCapabilities())) {
+    // Remember which sensor shows each plain reading, so a renumbered or newly found sensor
+    // can't take it over; an owner stays when its sensor is missing for a while (#122)
+    const stored = this.readingOwners();
+    const owners = { ...TasmotaDiscoveryPayload.readingOwners(entry?.sensors, stored), ...stored };
+    if (JSON.stringify(owners) !== JSON.stringify(stored)) await this.setStoreValue(READING_OWNERS, owners);
+    const options = TasmotaDiscoveryPayload.sensorReadingOptions(entry?.sensors, owners);
+    for (const cap of TasmotaDiscoveryPayload.missingSensorReadingCapabilities(entry?.sensors, this.getCapabilities(), owners)) {
       this.log(`Sensor reports ${cap}, adding it`);
       await this.addCapability(cap);
     }
+    // Title each sub-capability with its sensor's current name, which Tasmota can renumber
+    for (const [cap, option] of Object.entries(options)) {
+      if (this.hasCapability(cap) && this.capabilityTitle(cap) !== option.title.en) await this.setCapabilityOptions(cap, option);
+    }
+  }
+
+  /** Which sensor shows each plain reading capability (#122), as stored at pairing or discovery */
+  private readingOwners(): ReadingOwners {
+    return (this.getStoreValue(READING_OWNERS) as ReadingOwners | null) ?? {};
   }
 
   /** Update settings (and MQTT routing, if the topic changed) from a discovery message. */
@@ -258,8 +275,40 @@ export default class TasmotaDeviceBase extends Homey.Device {
    * Subclasses that override it call super.
    */
   protected onTasmotaSensor(data: Record<string, unknown>): void {
-    for (const [capability, value] of TasmotaDiscoveryPayload.sensorReadings(data)) {
-      if (this.hasCapability(capability)) this.setCapabilityValueIfChanged(capability, value);
+    const app = this.homey.app as TasmotaMqttApp;
+    for (const [capability, value, sensor] of TasmotaDiscoveryPayload.sensorReadings(data, this.getCapabilities(), this.readingOwners())) {
+      if (!this.hasCapability(capability) || this.getCapabilityValue(capability) === value) continue;
+      this.setCapabilityValue(capability, value).catch(this.error);
+      app.triggerReadingChanged(this, capability, value, sensor);
+    }
+  }
+
+  /**
+   * The device's sensor readings for the reading Flow cards (#122): "Temperature", or with
+   * several sensors "Temperature (BME280)" and "Temperature (SHT3X)".
+   */
+  readingChoices(): Array<{ name: string; id: string }> {
+    const caps = this.getCapabilities();
+    const sensors = (this.homey.app as TasmotaMqttApp).discoveryManager.getDevice(this.getSetting('mac') as string)?.sensors;
+    const fromDiscovery = new Map(TasmotaDiscoveryPayload.sensorReadingList(sensors, this.readingOwners()).map((r) => [r.capability, r]));
+    return SENSOR_READINGS.flatMap(({ capability, title }) => caps
+      .filter((cap) => readingBase(cap) === capability)
+      .map((cap) => {
+        const several = caps.some((c) => c !== cap && readingBase(c) === capability);
+        const sensor = fromDiscovery.get(cap)?.sensor;
+        const named = this.capabilityTitle(cap) ?? (several && sensor ? `${title} (${sensor})` : title);
+        return { name: named, id: cap };
+      }));
+  }
+
+  /** The title set on a sub-capability, if any */
+  private capabilityTitle(cap: string): string | undefined {
+    if (!cap.includes('.')) return undefined;
+    try {
+      const { title } = this.getCapabilityOptions(cap) as { title?: { en?: string } | string };
+      return typeof title === 'string' ? title : title?.en;
+    } catch {
+      return undefined; // Homey throws for a capability with no options set yet
     }
   }
 
