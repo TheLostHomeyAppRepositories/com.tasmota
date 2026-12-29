@@ -21,6 +21,9 @@ function coveredByGlobal(base: string): boolean {
 
 type MessageHandler = (topic: string, payload: string) => void;
 
+/** State queries wait this long, and identical ones asked meanwhile go out once (#140) */
+export const QUERY_DELAY_MS = 500;
+
 export default class TasmotaMqttApp extends Homey.App {
   mqttClient!: MqttClient;
   discoveryManager!: DiscoveryManager;
@@ -183,6 +186,29 @@ export default class TasmotaMqttApp extends Homey.App {
    * without the last level. Several devices can share one (multi-relay).
    */
   private messageHandlers = new Map<string, Set<MessageHandler>>();
+
+  /** State queries (topic and payload) waiting to go out (#140) */
+  private pendingQueries = new Set<string>();
+
+  /**
+   * Publish a state query after `QUERY_DELAY_MS`, once however often it's asked meanwhile. Every
+   * Homey device of a Tasmota device (each relay, a light, its inputs) asks on start and when it
+   * comes online, and they share one topic and see every reply, so one query is enough (#140).
+   * A device asks only once it listens, so it gets the reply of the query it joined: sending the
+   * first at once and dropping the rest would leave a device that started listening just after the
+   * reply without state. Home Assistant debounces its polls the same way (hatasmota/mqtt.py).
+   * Returns whether this call scheduled it.
+   */
+  publishQuery(topic: string, payload: string): boolean {
+    const key = `${topic}\n${payload}`;
+    if (this.pendingQueries.has(key)) return false;
+    this.pendingQueries.add(key);
+    this.homey.setTimeout(() => {
+      this.pendingQueries.delete(key);
+      this.mqttClient.publish(topic, payload);
+    }, QUERY_DELAY_MS);
+    return true;
+  }
 
   registerMessageHandler(baseTopics: string[], handler: MessageHandler): void {
     for (const base of new Set(baseTopics)) {
